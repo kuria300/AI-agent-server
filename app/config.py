@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     redis_password: str = "hello123"
     redis_ttl: int = 604800
     redis_url: str = "redis://:hello123@redis:6379/0"
-    weather_api_key: str
+    weather_api_key: str | None = None
 
     # POSTGRES SETTINGS 
     postgres_host: str ="localhost"

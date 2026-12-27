@@ -1,3 +1,13 @@
+import asyncio
+import logging
+from functools import lru_cache, partial
+import httpx
+import ollama
+import requests
+from fastapi import HTTPException
+from redis.exceptions import RedisError
+from langsmith.utils import LangSmithError
+from langchain_core.prompts import BasePromptTemplate
 from app.prompts.prompt import SYSTEM_PROMPT, CODING_PROMPT, RESEARCH_PROMPT
 from app.state import app_state
 from langchain_classic.agents import create_react_agent, AgentExecutor
@@ -7,7 +17,7 @@ from langsmith import Client
 from langchain_community.chat_message_histories import RedisChatMessageHistory
 from langchain_core.runnables.history import RunnableWithMessageHistory
 from langchain_community.tools import DuckDuckGoSearchRun
-from app.tools.tools import read_file, calculator, search, get_weather, search_documents
+from app.tools.tools import read_file, calculator, search, get_weather, build_search_documents_tool
 from app.services.redis_service import redis_client, clear_history as clear_history_redis
 from app.config import settings
 
@@ -20,6 +30,8 @@ PROMPTS= {
 
 client = Client()
 
+logger = logging.getLogger(__name__)
+
 def _composite_session_id(session_id: str, mode: str) -> str:
     """
     scope each mode to its own redis history by folding mode into the session key
@@ -27,10 +39,11 @@ def _composite_session_id(session_id: str, mode: str) -> str:
     """
     return f"{session_id}:{mode}"
 
-def get_tool_for_mode(mode: str) -> list:
+def get_tool_for_mode(mode: str, session_id: str) -> list:
     """
     each mode gets different tools 
     """
+    search_documents = build_search_documents_tool(session_id)
 
     if mode == "coding":
         return [calculator, DuckDuckGoSearchRun(), read_file, search_documents]
@@ -42,6 +55,11 @@ def get_tool_for_mode(mode: str) -> list:
         return [get_weather, search, calculator, read_file, search_documents]
 
 
+@lru_cache(maxsize=1)
+def _pull_react_chat_prompt() -> BasePromptTemplate:
+    return client.pull_prompt("hwchase17/react-chat", dangerously_pull_public_prompt=True)
+
+
 def get_prompt_for_mode(mode:str):
     """
     each mode gets its own personality 
@@ -50,13 +68,13 @@ def get_prompt_for_mode(mode:str):
     """
 
     if mode == 'coding':
-        prompt = client.pull_prompt("hwchase17/react-chat", dangerously_pull_public_prompt=True)
+        prompt = _pull_react_chat_prompt()
         prompt = prompt.partial(system_message=CODING_PROMPT)
     elif mode == 'research':
-        prompt = client.pull_prompt("hwchase17/react-chat", dangerously_pull_public_prompt=True)
+        prompt = _pull_react_chat_prompt()
         prompt = prompt.partial(system_message=RESEARCH_PROMPT)
     else:
-        prompt = client.pull_prompt("hwchase17/react-chat", dangerously_pull_public_prompt=True)
+        prompt = _pull_react_chat_prompt()
         prompt = prompt.partial(system_message=SYSTEM_PROMPT)
 
     return prompt
@@ -145,11 +163,17 @@ async def generate_reply(question: str,  session_id: str, mode: str = 'general')
      then return reply back to user 
     """
 
-    llm = app_state['llm']
+    llm = app_state.get('llm')
+    if llm is None:
+        raise HTTPException(status_code=503, detail="LLM is not initialized. The server has not finished starting up.")
 
-    tools= get_tool_for_mode(mode=mode)
+    tools= get_tool_for_mode(mode=mode, session_id=session_id)
 
-    prompts = get_prompt_for_mode(mode=mode)
+    try:
+        prompts = await asyncio.get_running_loop().run_in_executor(app_state.get('thread_pool'), partial(get_prompt_for_mode, mode=mode))
+    except (LangSmithError, requests.RequestException) as e:
+        logger.exception("failed to pull agent prompt from LangSmith")
+        raise HTTPException(status_code=503, detail="Could not load the agent prompt from LangSmith. Please try again later.") from e
 
     # build agent with right tools, instructioins and pass llm
     agent = create_react_agent(
@@ -160,16 +184,23 @@ async def generate_reply(question: str,  session_id: str, mode: str = 'general')
 
     # executor runs the agent 
     executor = AgentExecutor(
-        agent=agent,
-        tools=tools,
-        verbose=True,
-        max_iterations=5,
-        handle_parsing_errors=(
-        "Parsing Error! Please correct your mistake immediately by checking these rules:\n"
-        "1. Check your output and make sure Action and Action Input are on separate lines, then try again.\n"
-        "2. Check your available tools! If you do not need a tool to answer or the tool does not exist, output your Final Answer directly."
+    agent=agent,
+    tools=tools,
+    verbose=True,
+    max_iterations=10,
+    early_stopping_method="generate",
+    handle_parsing_errors=(
+        "FORMAT ERROR. You must strictly follow ONE of these two formats:\n\n"
+        "Option A (To use a tool):\n"
+        "Thought: <your reasoning>\n"
+        "Action: <exact_tool_name>\n"
+        "Action Input: <valid_input>\n\n"
+        "Option B (To reply to the user):\n"
+        "Thought: I now know the final answer\n"
+        "Final Answer: <your response to the user>"
     )
-    )
+)
+
 
     # build memory from redis for given session_id
     # This automatically writes to and reads from redis!
@@ -182,10 +213,23 @@ async def generate_reply(question: str,  session_id: str, mode: str = 'general')
     )
 
     # Run with question using async execution
-    result = await agent_with_memory.ainvoke(
-        {"input": question}, 
-        config={"configurable": {"session_id": _composite_session_id(session_id, mode)}}
-    )
+    try:
+        result = await agent_with_memory.ainvoke(
+            {"input": question}, 
+            config={"configurable": {"session_id": _composite_session_id(session_id, mode)}}
+        )
+    except (httpx.HTTPError, ollama.ResponseError) as e:
+        logger.exception("LLM backend (Ollama) request failed")
+        raise HTTPException(status_code=503, detail="The LLM backend (Ollama) is unavailable. Please try again later.") from e
+    except RedisError as e:
+        logger.exception("chat history store (Redis) request failed")
+        raise HTTPException(status_code=503, detail="The chat history store (Redis) is unavailable. Please try again later.") from e
+    except LangSmithError as e:
+        logger.exception("LangSmith request failed")
+        raise HTTPException(status_code=503, detail="LangSmith is unavailable. Please try again later.") from e
+    except Exception as e:
+        logger.exception("agent failed to generate a reply")
+        raise HTTPException(status_code=500, detail="The agent failed to generate a reply.") from e
 
     return result["output"]
 

@@ -1,12 +1,16 @@
 import os
 import uuid
+import asyncio
+from functools import partial
+from pathlib import Path
 from sqlalchemy import select, delete, func
 from sqlalchemy.ext.asyncio import AsyncSession
-from langchain_community.embeddings import OllamaEmbeddings
+from langchain_ollama import OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader, TextLoader
 from app.config import settings
 from app.models.document import DocumentChunk
+from app.state import app_state
 
 
 UPLOAD_DIR = "./uploads"
@@ -30,8 +34,7 @@ async def save_uploaded_document(file_content: bytes, file_name: str)-> str:
 
     filepath = os.path.join(UPLOAD_DIR, unique_name)
 
-    with open(filepath, "wb") as f:
-        f.write(file_content)
+    await asyncio.get_running_loop().run_in_executor(app_state.get('thread_pool'), partial(Path(filepath).write_bytes, file_content))
 
     return filepath
 
@@ -50,7 +53,7 @@ async def store_document(db: AsyncSession,filepath, filename, session_id) -> int
     else:
         loader = TextLoader(filepath, encoding="utf-8")
 
-    documents = loader.load()
+    documents = await asyncio.get_running_loop().run_in_executor(app_state.get('thread_pool'), loader.load)
     print(f"Loaded {len(documents)} pages")
 
 
@@ -69,7 +72,7 @@ async def store_document(db: AsyncSession,filepath, filename, session_id) -> int
     texts = [chunk.page_content.strip() for chunk in chunks if chunk.page_content.strip()]
     print(f"Embedding {len(texts)} chunks...")
 
-    embeddings= embeddings_model.embed_documents(texts)
+    embeddings= await asyncio.get_running_loop().run_in_executor(app_state.get('thread_pool'), partial(embeddings_model.embed_documents, texts))
 
     # we take a chunk of text and loop througgh words and put its corrsponding embeddings into db and we do that for all chhunks
     chunk_objects =[DocumentChunk(session_id=session_id, filename=filename, chunk_index=i, content=texts[i], embedding=embeddings[i]) for i in range(len(texts))]
@@ -110,7 +113,7 @@ async def search_document(db: AsyncSession, query:str, session_id: str, top_k:in
     """
 
     # we embed the query into 768 dimensions of numbers as it uses nomic-embed-text
-    query_embedding = embeddings_model.embed_query(query)
+    query_embedding = await asyncio.get_running_loop().run_in_executor(app_state.get('thread_pool'), partial(embeddings_model.embed_query, query))
 
     # this stmt queries db and gets filename, content and  chunk then we do cosine distance and lable row similarity and order y best matching to least and limit to 5    
     stmt = (
