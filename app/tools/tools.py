@@ -1,9 +1,10 @@
 # read_file, calculator, search_news, get_weather
 # docstrings are important to ai agents eg langchain
 import os
+import inspect
 import requests
-import asyncio
 from langchain.tools import tool
+from langchain_core.tools import BaseTool, StructuredTool
 from sympy import sympify, N, SympifyError, sin, cos, tan, sqrt, log, exp, pi, E
 from duckduckgo_search import DDGS
 from app.services.vector_service import search_document as vector_search
@@ -80,8 +81,7 @@ def read_file(filepath: str)-> str:
 
 
 
-@tool
-def search_documents(query: str) -> str:
+async def search_documents(query: str, session_id: str) -> str:
     """
        Search content the user has uploaded through the chat (PDFs, .txt, .docx,
     and similar documents) using semantic vector search, and return the most
@@ -131,7 +131,7 @@ def search_documents(query: str) -> str:
     match score — or a message saying nothing relevant was found.
 
     """
-    async def perform_search():
+    try:
         session_factory = get_session_factory()
         
         # Open the database session safely
@@ -139,14 +139,22 @@ def search_documents(query: str) -> str:
             # Call your vector search and pass the db session
             return await vector_search(
                 query=query,
-                session_id="kingslanding_local",
+                session_id=session_id,
                 db=db
             )
-    try:
-        result = asyncio.run(perform_search())
-        return result
     except Exception as e:
         return f"error {str(e)}"
+
+
+def build_search_documents_tool(session_id: str) -> BaseTool:
+    async def search_documents_for_session(query: str) -> str:
+        return await search_documents(query=query, session_id=session_id)
+
+    return StructuredTool.from_function(
+        coroutine=search_documents_for_session,
+        name="search_documents",
+        description=inspect.getdoc(search_documents) or "",
+    )
 
 
 
@@ -201,7 +209,7 @@ def calculator(expression: str) -> str:
 
         # we change to base 10 if one arg passed log(100)
         expr = expr.replace(
-            lambda x : x.is_Log() and len(x.args) == 1,
+            lambda x : isinstance(x, log) and len(x.args) == 1,
             lambda x: log(x.args[0], 10) 
         )
 
@@ -323,6 +331,8 @@ def get_weather(city: str)-> str:
         from app.config import settings
 
         api_key=settings.weather_api_key
+        if not api_key:
+            return "Weather service is not configured: WEATHER_API_KEY is missing, so current weather can't be fetched."
 
         url =f"https://api.openweathermap.org/data/2.5/weather?q={city}&appid={api_key}&units=metric"
 
