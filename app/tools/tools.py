@@ -1,15 +1,27 @@
 # read_file, calculator, search_news, get_weather
 # docstrings are important to ai agents eg langchain
 import os
+import ast
+import asyncio
 import inspect
+import ipaddress
+import socket
+from datetime import datetime
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+import httpx
 import requests
 from langchain.tools import tool
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from sympy import sympify, N, SympifyError, sin, cos, tan, sqrt, log, exp, pi, E
-from duckduckgo_search import DDGS
-from app.services.vector_service import search_document as vector_search
+from ddgs import DDGS
+from app.services.vector_service import search_document as vector_search, list_documents as vector_list_documents, get_document_text, find_document_names
 from app.config import settings
 from app.db import get_session_factory
+from app.state import app_state
 
 
 @tool
@@ -30,11 +42,12 @@ def read_file(filepath: str)-> str:
     - Fetching content from a URL or the web — use search instead.
 
     INPUT FORMAT:
-    A full, absolute file path as a string.
+    A file path as a string, absolute or relative to the server's working
+    directory. Only files inside the server's allowed folders (by default
+    the app source folder and the uploads folder) can be read.
     Examples:
-    - '/home/user/project/main.py'
+    - 'app/services/agent.py'
     - '/app/app/services/agent.py'
-    - '/home/user/notes/todo.txt'
 
     LIMITS:
     - Only works on files under 1MB. Larger files will be rejected — ask the
@@ -49,6 +62,12 @@ def read_file(filepath: str)-> str:
     """
 
     try:
+        resolved_path = _resolve_readable_path(filepath)
+        if resolved_path is None:
+            allowed = ", ".join(settings.read_file_allowed_dirs)
+            return f"Access denied: '{filepath}' is outside the folders this tool may read ({allowed})"
+        filepath = str(resolved_path)
+
         # check file exists
         if not os.path.exists(filepath):
             return f"File not found: '{filepath}'"
@@ -81,11 +100,23 @@ def read_file(filepath: str)-> str:
 
 
 
+def _resolve_readable_path(filepath: str) -> Path | None:
+    candidate = Path(filepath).expanduser().resolve()
+    if candidate.name.startswith(".env"):
+        return None
+    for allowed_dir in settings.read_file_allowed_dirs:
+        if candidate.is_relative_to(Path(allowed_dir).resolve()):
+            return candidate
+    return None
+
+
 async def search_documents(query: str, session_id: str) -> str:
     """
        Search content the user has uploaded through the chat (PDFs, .txt, .docx,
-    and similar documents) using semantic vector search, and return the most
-    relevant matching chunks of text.
+    and similar documents) and the shared knowledge base (official docs for
+    Python, FastAPI, Django, React, PostgreSQL, Docker, Kubernetes, JavaScript,
+    plus Wikipedia articles and arXiv AI/ML paper abstracts) using semantic
+    vector search, and return the most relevant matching chunks of text.
 
     USE THIS WHEN:
     - The user asks a question about a document they uploaded.
@@ -93,6 +124,9 @@ async def search_documents(query: str, session_id: str) -> str:
       or what it contains.
     - The user refers to "the file I uploaded", "the document", "this PDF",
       or similar, without pasting the content themselves.
+    - The user asks a technical question that the official docs in the
+      knowledge base can answer (e.g. a FastAPI, Django, React or Docker
+      feature), so you can ground your answer in the real documentation.
 
     DO NOT USE THIS FOR:
     - Files on the local filesystem the user gives you a path to — use
@@ -116,19 +150,20 @@ async def search_documents(query: str, session_id: str) -> str:
     - Do not invent a narrow or oddly specific question.
     - Instead, search broadly — something like "summary", "overview", "main
       topic", or "what is this document about" — so you can describe what
-      the document is and what it generally contains in your Final Answer.
+      the document is and what it generally contains in your answer.
 
     AVOID REPEATED CALLS:
     - Do not call this tool more than once with the same or a near-identical
       query. If a call already returned relevant results, use them to write
-      your Final Answer instead of searching again.
+      your answer instead of searching again.
     - If a search genuinely returns nothing useful, try ONE reformulated
       query — do not repeat the exact same input.
 
     RETURNS:
     A string with the most relevant chunks of text found in the user's
-    uploaded documents, each labeled with its source filename and a rough
-    match score — or a message saying nothing relevant was found.
+    uploaded documents and the knowledge base, each labeled with its source
+    filename and a rough match score — or a message saying nothing relevant
+    was found.
 
     """
     try:
@@ -158,6 +193,51 @@ def build_search_documents_tool(session_id: str) -> BaseTool:
 
 
 
+_CALCULATOR_FUNCTIONS = {"sin", "cos", "tan", "sqrt", "log", "ln", "exp"}
+_CALCULATOR_CONSTANTS = {"pi", "E", "e"}
+_CALCULATOR_MAX_EXPONENT = 1000
+
+
+def _validate_math_expression(expression: str) -> None:
+    tree = ast.parse(expression.replace("^", "**"), mode="eval")
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Expression, ast.Load, ast.operator, ast.unaryop, ast.UnaryOp)):
+            continue
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Pow):
+                _validate_exponent(node.right)
+            continue
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            continue
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _CALCULATOR_FUNCTIONS and not node.keywords:
+            continue
+        if isinstance(node, ast.Name) and node.id in _CALCULATOR_FUNCTIONS | _CALCULATOR_CONSTANTS:
+            continue
+        raise ValueError(f"Unsupported element in expression: {ast.dump(node)[:60]}")
+
+
+def _validate_exponent(exponent: ast.expr) -> None:
+    if any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.Pow) for n in ast.walk(exponent)):
+        raise ValueError("Nested powers like a ** b ** c are not supported.")
+    for n in ast.walk(exponent):
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and abs(n.value) > _CALCULATOR_MAX_EXPONENT:
+            raise ValueError(f"Exponent too large (max {_CALCULATOR_MAX_EXPONENT}).")
+
+
+# we change to base 10 if one arg passed log(100)
+def _log_base_10_default(value, base=10):
+    return log(value, base)
+
+
+def _format_number(result) -> str:
+    if result.is_real and result.is_finite:
+        as_float = float(result)
+        if as_float.is_integer() and abs(as_float) < 1e15:
+            return str(int(as_float))
+        return f"{as_float:.10g}"
+    return str(result)
+
+
 @tool
 def calculator(expression: str) -> str:
     """
@@ -181,8 +261,8 @@ def calculator(expression: str) -> str:
 
     IMPORTANT LOG BEHAVIOR:
     - log(x) with ONE argument defaults to base 10, e.g. log(100) = 2
-    - For natural log (base e), pass e explicitly: log(x, e)
-    - For a custom base, pass it as the second argument: log(100, 10)
+    - For natural log (base e), use ln(x) or pass e explicitly: log(x, e)
+    - For a custom base, pass it as the second argument: log(8, 2)
 
     INPUT FORMAT:
     A single math expression as a plain string, using standard notation.
@@ -198,30 +278,25 @@ def calculator(expression: str) -> str:
     message if the expression has invalid syntax or can't be evaluated.
     """
     try:
+        _validate_math_expression(expression)
+
         local_dict = {
             "sin": sin, "cos": cos, "tan": tan,
-            "sqrt": sqrt, "log": log, "exp": exp,
-            "pi": pi, "E": E
+            "sqrt": sqrt, "log": _log_base_10_default, "ln": log, "exp": exp,
+            "pi": pi, "E": E, "e": E
         }
 
         # parse the expresssion to format understood log(100) -> sympy.log(Integer(100))
         expr = sympify(expression, locals=local_dict)
 
-        # we change to base 10 if one arg passed log(100)
-        expr = expr.replace(
-            lambda x : isinstance(x, log) and len(x.args) == 1,
-            lambda x: log(x.args[0], 10) 
-        )
-
         result = N(expr)
 
-        if result.is_integer:
-            result = int(result)
-            
-        return f"Result: {result}"
+        return f"Result: {_format_number(result)}"
 
-    except SympifyError:
+    except (SympifyError, SyntaxError):
         return "Error: Invalid math expression. Check syntax."
+    except ValueError as e:
+        return f"Error: {str(e)}"
     except Exception as e:
         return f"Error: {str(e)}"
 
@@ -279,7 +354,7 @@ def search(query: str, timelimit: str= "m")-> str:
         results=[]
 
         with DDGS() as ddgs:
-            web_results= ddgs.text(query, max_results=5, timelimit=timelimit)
+            web_results= ddgs.text(query, max_results=5, timelimit=timelimit) or []
 
             for item in web_results:
                 results.append(
@@ -293,7 +368,7 @@ def search(query: str, timelimit: str= "m")-> str:
         return f"Web results for '{query}' (timelimit={timelimit}):\n\n" + "\n\n".join(results)
 
     except ImportError:
-        return "duckduckgo-search not available"
+        return "ddgs search package not available"
     except Exception as e:
         return f"Search error: {str(e)}"
 
@@ -368,13 +443,347 @@ def get_weather(city: str)-> str:
         return f"get waether error: {str(e)}"
 
 
+_FETCH_MAX_BYTES = 2 * 1024 * 1024
+_FETCH_MAX_CHARS = 4000
+_FETCH_MAX_REDIRECTS = 3
+_FETCH_USER_AGENT = "KingsLandingAgent/1.0"
+_SUMMARY_SOURCE_MAX_CHARS = settings.ollama_num_ctx * 2
 
 
+async def list_documents(session_id: str) -> str:
+    """
+    List the documents that search_documents and summarize_document can use:
+    files the user uploaded in this chat, and the sources in the shared
+    knowledge base.
+
+    USE THIS WHEN:
+    - The user asks what files they uploaded, what documents you have, or
+      what you can search.
+    - You need the exact filename before calling summarize_document.
+
+    DO NOT USE THIS FOR:
+    - Answering questions about a document's content — use search_documents.
+
+    INPUT: none.
+
+    RETURNS:
+    The user's uploaded filenames with their chunk counts, and the knowledge
+    base grouped by source with the number of files in each.
+    """
+    try:
+        async with get_session_factory()() as db:
+            documents = await vector_list_documents(db=db, session_id=session_id)
+    except Exception as e:
+        return f"error listing documents: {str(e)}"
+
+    lines = ["Uploaded in this chat:"]
+    if documents["session"]:
+        lines += [f"- {filename} ({chunks} chunks)" for filename, chunks in documents["session"][:50]]
+        if len(documents["session"]) > 50:
+            lines.append(f"- ...and {len(documents['session']) - 50} more")
+    else:
+        lines.append("- (none)")
+
+    sources: dict[str, int] = {}
+    for filename, _ in documents["knowledge_base"]:
+        source = filename.split("/", 1)[0] if "/" in filename else "other"
+        sources[source] = sources.get(source, 0) + 1
+
+    lines.append("")
+    lines.append("Shared knowledge base:")
+    if sources:
+        lines += [f"- {source}: {count} files" for source, count in sorted(sources.items())]
+    else:
+        lines.append("- (empty)")
+    return "\n".join(lines)
 
 
+async def summarize_document(filename: str, session_id: str, focus: str = "") -> str:
+    """
+    Summarize one whole document the user uploaded, or one file from the
+    knowledge base, by its filename.
+
+    USE THIS WHEN:
+    - The user asks to summarize, explain, or give an overview of a specific
+      uploaded file or document.
+    - The user asks "what does this document entail" or "what is this file
+      about" about one specific file.
+
+    DO NOT USE THIS FOR:
+    - Finding an answer to a specific question across many documents — use
+      search_documents instead.
+
+    INPUT:
+    - filename: the document's filename, or part of it (e.g. 'notes.txt' or
+      'fastapi/tutorial/first-steps.md'). Call list_documents if unsure.
+    - focus: optional, what the user wants the summary to concentrate on.
+
+    RETURNS:
+    A short summary of the document — or a message listing close filename
+    matches if the name was not found exactly.
+    """
+    try:
+        async with get_session_factory()() as db:
+            text = await get_document_text(db=db, session_id=session_id, filename=filename)
+            if text is None:
+                matches = await find_document_names(db=db, session_id=session_id, name=filename)
+                if len(matches) == 1:
+                    filename = matches[0]
+                    text = await get_document_text(db=db, session_id=session_id, filename=filename)
+                elif matches:
+                    return f"Several documents match '{filename}': " + ", ".join(matches) + ". Ask which one, or call again with the exact filename."
+    except Exception as e:
+        return f"error loading document: {str(e)}"
+
+    if not text:
+        return f"No document named '{filename}' was found. Call list_documents to see available filenames."
+
+    llm = app_state.get("llm")
+    if llm is None:
+        return "error: the language model is not initialized"
+
+    truncated = len(text) > _SUMMARY_SOURCE_MAX_CHARS
+    source_text = text[:_SUMMARY_SOURCE_MAX_CHARS]
+    instructions = "Summarize the document below in clear, simple language: its purpose, the main points, and any important steps, values, or conclusions. Use short bullet points."
+    if focus:
+        instructions += f" Concentrate on: {focus}."
+
+    try:
+        response = await llm.ainvoke([
+            SystemMessage(content=instructions),
+            HumanMessage(content=f"Document: {filename}\n\n{source_text}"),
+        ])
+    except (httpx.HTTPError, ConnectionError) as e:
+        return f"error summarizing document: {str(e)}"
+
+    note = f"\n\n(Summary covers the first {_SUMMARY_SOURCE_MAX_CHARS} of {len(text)} characters.)" if truncated else ""
+    return f"Summary of {filename}:\n{response.content}{note}"
 
 
+class _ReadableTextParser(HTMLParser):
+    _SKIP_TAGS = {"script", "style", "noscript", "svg", "head", "nav", "footer", "form"}
+    _BLOCK_TAGS = {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "pre", "section", "article"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.title = ""
+        self._skip_depth = 0
+        self._in_title = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "title":
+            self._in_title = True
+        if tag in self._SKIP_TAGS:
+            self._skip_depth += 1
+        elif tag in self._BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "title":
+            self._in_title = False
+        if tag in self._SKIP_TAGS and self._skip_depth:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title += data
+        elif not self._skip_depth:
+            self.parts.append(data)
+
+    def text(self) -> str:
+        lines = (" ".join(line.split()) for line in "".join(self.parts).splitlines())
+        return "\n".join(line for line in lines if line)
 
 
+async def _ensure_public_host(hostname: str) -> None:
+    infos = await asyncio.get_running_loop().getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+    for info in infos:
+        address = ipaddress.ip_address(info[4][0])
+        if not address.is_global:
+            raise ValueError(f"'{hostname}' resolves to a private or local address, which is not allowed")
 
 
+@tool
+async def fetch_url(url: str) -> str:
+    """
+    Download a public web page and return its readable text.
+
+    USE THIS WHEN:
+    - The user gives you a link and asks what it says, or to summarize or
+      explain it.
+    - A search result looks relevant and you need the full page content,
+      not just the short snippet.
+
+    DO NOT USE THIS FOR:
+    - Finding pages in the first place — use search first.
+    - Uploaded documents — use search_documents or summarize_document.
+
+    INPUT:
+    A full http or https URL, e.g. 'https://fastapi.tiangolo.com/tutorial/'.
+
+    RETURNS:
+    The page title and up to the first 4000 characters of its text — or an
+    error message if the page can't be fetched.
+    """
+    try:
+        current_url = url
+        async with httpx.AsyncClient(timeout=10, follow_redirects=False, headers={"User-Agent": _FETCH_USER_AGENT}) as client:
+            for _ in range(_FETCH_MAX_REDIRECTS + 1):
+                parsed = urlparse(current_url)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                    return f"error: '{current_url}' is not a valid http(s) URL"
+                await _ensure_public_host(parsed.hostname)
+
+                async with client.stream("GET", current_url) as response:
+                    if response.is_redirect and "location" in response.headers:
+                        current_url = urljoin(current_url, response.headers["location"])
+                        continue
+                    if response.status_code >= 400:
+                        return f"error: {current_url} returned HTTP {response.status_code}"
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        body.extend(chunk)
+                        if len(body) >= _FETCH_MAX_BYTES:
+                            break
+                    content_type = response.headers.get("content-type", "")
+                    encoding = response.encoding or "utf-8"
+                    break
+            else:
+                return f"error: too many redirects for {url}"
+    except ValueError as e:
+        return f"error: {str(e)}"
+    except (httpx.HTTPError, socket.gaierror) as e:
+        return f"error fetching {url}: {str(e)}"
+
+    raw_text = bytes(body).decode(encoding, errors="replace")
+    if "html" in content_type:
+        parser = _ReadableTextParser()
+        parser.feed(raw_text)
+        title, page_text = parser.title.strip(), parser.text()
+    elif content_type.startswith("text/") or "json" in content_type:
+        title, page_text = "", raw_text
+    else:
+        return f"error: {current_url} is '{content_type}', not a text page"
+
+    truncated = len(page_text) > _FETCH_MAX_CHARS
+    header = f"URL: {current_url}\n" + (f"Title: {title}\n" if title else "")
+    return header + "\n" + page_text[:_FETCH_MAX_CHARS] + ("\n\n(truncated)" if truncated else "")
+
+
+@tool
+def get_datetime(timezone: str = "UTC") -> str:
+    """
+    Get the current date, time and weekday.
+
+    USE THIS WHEN:
+    - The user asks what day, date or time it is, or how long until a date.
+    - You need today's date to judge whether information is recent.
+
+    INPUT:
+    An IANA timezone name (optional, default 'UTC'), e.g. 'Africa/Nairobi',
+    'Europe/London', 'America/New_York'.
+
+    RETURNS:
+    The current date and time in that timezone.
+    """
+    try:
+        now = datetime.now(ZoneInfo(timezone))
+    except (ZoneInfoNotFoundError, ValueError):
+        return f"Unknown timezone '{timezone}'. Use an IANA name like 'Africa/Nairobi' or 'UTC'."
+    return f"{now:%A, %d %B %Y, %H:%M:%S} ({timezone}, UTC offset {now:%z})"
+
+
+def _bind_session_tool(function, session_id: str, return_direct: bool = False) -> BaseTool:
+    parameters = [p for p in inspect.signature(function).parameters.values() if p.name != "session_id"]
+
+    async def bound(**kwargs):
+        return await function(session_id=session_id, **kwargs)
+
+    bound.__signature__ = inspect.Signature(parameters, return_annotation=str)
+    bound.__annotations__ = {p.name: p.annotation for p in parameters} | {"return": str}
+    bound.__name__ = function.__name__
+    return StructuredTool.from_function(
+        coroutine=bound,
+        name=function.__name__,
+        description=inspect.getdoc(function) or "",
+        return_direct=return_direct,
+    )
+
+
+def build_list_documents_tool(session_id: str) -> BaseTool:
+    return _bind_session_tool(list_documents, session_id)
+
+
+def build_summarize_document_tool(session_id: str) -> BaseTool:
+    return _bind_session_tool(summarize_document, session_id, return_direct=True)
+
+
+class SandboxRunnerClient:
+    TIMEOUT_SECONDS = 40
+
+    def __init__(self, base_url: str, token: str | None):
+        self._base_url = base_url.rstrip("/")
+        self._token = token
+
+    async def run(self, command: str) -> dict:
+        if not self._token:
+            raise RuntimeError("SANDBOX_TOKEN is not configured")
+        async with httpx.AsyncClient(timeout=self.TIMEOUT_SECONDS) as client:
+            response = await client.post(
+                f"{self._base_url}/run",
+                json={"command": command},
+                headers={"Authorization": f"Bearer {self._token}"},
+            )
+            response.raise_for_status()
+            return response.json()
+
+
+sandbox_client = SandboxRunnerClient(settings.sandbox_url, settings.sandbox_token)
+
+
+@tool(response_format="content_and_artifact")
+async def run_command(command: str) -> tuple[str, dict | None]:
+    """
+    Run one shell command inside an isolated sandbox container and return its output.
+
+    The sandbox has no internet access, a 20 second time limit and an 8 KB output limit.
+    Commands run in /workspace, the only writable folder. The user must approve every
+    command before it runs, and may deny it.
+
+    ALLOWED: ls, cat, head, tail, grep, find, wc, python, git status, git log, git diff, pip list.
+    NOT ALLOWED: pipes, ;, &&, $, backticks, redirects (> <), backslashes, '..' in paths,
+    absolute paths outside /workspace, find -exec/-delete.
+
+    Input: the full command as one string, e.g. "ls -la" or "grep -n TODO notes.txt".
+    """
+    try:
+        result = await sandbox_client.run(command)
+    except (httpx.HTTPError, RuntimeError) as error:
+        return f"The sandbox is unavailable, so the command was not run: {error}", None
+
+    if result.get("rejected"):
+        return f"The sandbox refused this command: {result.get('error')}. Do not retry it unchanged.", {
+            "command": command,
+            "exit_code": None,
+            "output": result.get("error", ""),
+            "rejected": True,
+            "timed_out": False,
+            "truncated": False,
+        }
+
+    notes = []
+    if result.get("timed_out"):
+        notes.append("the command was stopped after 20 seconds")
+    if result.get("truncated"):
+        notes.append("the output was cut to the first 8 KB")
+    note_text = f" ({'; '.join(notes)})" if notes else ""
+    content = f"Command: {command}\nExit code: {result.get('exit_code')}{note_text}\nOutput:\n{result.get('output') or '(no output)'}"
+    return content, {
+        "command": command,
+        "exit_code": result.get("exit_code"),
+        "output": result.get("output", ""),
+        "rejected": False,
+        "timed_out": bool(result.get("timed_out")),
+        "truncated": bool(result.get("truncated")),
+    }

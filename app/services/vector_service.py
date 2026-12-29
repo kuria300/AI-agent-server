@@ -3,7 +3,7 @@ import uuid
 import asyncio
 from functools import partial
 from pathlib import Path
-from sqlalchemy import select, delete, func
+from sqlalchemy import select, delete, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from langchain_ollama import OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -18,7 +18,7 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 # pull the model for embedding to be used 768 dimensions
 embeddings_model = OllamaEmbeddings(
-    model="nomic-embed-text",
+    model=settings.embedding_model,
     base_url=settings.ollama_base_url
 )
 
@@ -119,11 +119,12 @@ async def search_document(db: AsyncSession, query:str, session_id: str, top_k:in
     stmt = (
            select(DocumentChunk.content, DocumentChunk.filename, DocumentChunk.chunk_index, (
           1 - DocumentChunk.embedding.cosine_distance(query_embedding)).label("similarity"),)
-          ).where(DocumentChunk.session_id == session_id).order_by(DocumentChunk.embedding.cosine_distance(query_embedding)).limit(top_k)
+          ).where(DocumentChunk.session_id.in_(_searchable_session_ids(session_id))).order_by(DocumentChunk.embedding.cosine_distance(query_embedding)).limit(top_k)
 
 
+    await db.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
     result = await db.execute(stmt)
-    rows = result.fetchall()
+    rows = sorted(result.fetchall(), key=lambda row: row.similarity, reverse=True)
 
     if not rows:
         return "No relevant content found in your uploaded documents."
@@ -139,10 +140,54 @@ async def search_document(db: AsyncSession, query:str, session_id: str, top_k:in
     )
 
 
+def _searchable_session_ids(session_id: str) -> list[str]:
+    return [session_id, settings.knowledge_base_session_id]
 
 
+async def list_documents(db: AsyncSession, session_id: str) -> dict[str, list[tuple[str, int]]]:
+    stmt = (
+        select(DocumentChunk.session_id, DocumentChunk.filename, func.count())
+        .where(DocumentChunk.session_id.in_(_searchable_session_ids(session_id)))
+        .group_by(DocumentChunk.session_id, DocumentChunk.filename)
+        .order_by(DocumentChunk.filename)
+    )
+    result = await db.execute(stmt)
+
+    documents: dict[str, list[tuple[str, int]]] = {"session": [], "knowledge_base": []}
+    for owner, filename, chunk_count in result.all():
+        bucket = "knowledge_base" if owner == settings.knowledge_base_session_id else "session"
+        documents[bucket].append((filename, chunk_count))
+    return documents
 
 
+async def get_document_text(db: AsyncSession, session_id: str, filename: str) -> str | None:
+    stmt = (
+        select(DocumentChunk.session_id, DocumentChunk.content)
+        .where(
+            DocumentChunk.session_id.in_(_searchable_session_ids(session_id)),
+            DocumentChunk.filename == filename,
+        )
+        .order_by(DocumentChunk.session_id != session_id, DocumentChunk.chunk_index)
+    )
+    result = await db.execute(stmt)
+    rows = result.all()
+    if not rows:
+        return None
+    owner = rows[0].session_id
+    return "\n".join(row.content for row in rows if row.session_id == owner)
 
 
-
+async def find_document_names(db: AsyncSession, session_id: str, name: str, limit: int = 10) -> list[str]:
+    escaped = name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    stmt = (
+        select(DocumentChunk.filename)
+        .where(
+            DocumentChunk.session_id.in_(_searchable_session_ids(session_id)),
+            DocumentChunk.filename.ilike(f"%{escaped}%", escape="\\"),
+        )
+        .distinct()
+        .order_by(DocumentChunk.filename)
+        .limit(limit)
+    )
+    result = await db.execute(stmt)
+    return list(result.scalars().all())

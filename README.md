@@ -10,6 +10,8 @@ Key features
 - PostgreSQL with pgvector for storing embeddings and fast semantic search
 - File upload pipeline: save -> split -> embed -> store
 - Mode-based behavior: general, coding, research (tools and prompts vary by mode)
+- Native tool calling (LangChain `create_agent` + `ChatOllama`), so the model returns structured tool calls instead of text the server has to parse
+- Shared knowledge base: openly licensed docs, Wikipedia articles and arXiv abstracts seeded into pgvector and searchable from every chat
 - Docker Compose configuration with Redis, fats API and Postgres (pgvector image) included
 
 Repository structure (important files)
@@ -23,20 +25,22 @@ Repository structure (important files)
 - app/models/ — SQLAlchemy models (DocumentChunk for embedding storage)
 - docker-compose.yaml — preconfigured docker-compose for app, redis, and postgres
 - init.sql — DB init script (creates document_chunks table and pgvector extension)
-- uploads/ — directory used to persist uploaded files
+- app/tools/tools.py — agent tools
+- scripts/seed_knowledge_base.py — downloads docs and uploads them into the shared knowledge base
+- uploads/ — directory used to persist uploaded files (a named Docker volume in compose)
 
 Quickstart (Development)
 
-1. Create a Python 3.14+ virtual environment and install dependencies:
+1. Install dependencies with [uv](https://docs.astral.sh/uv/) (Python 3.14+):
 
-   python -m venv .venv
-   source .venv/bin/activate
-   pip install -r requirements.txt
+   uv sync
+
+   requirements.txt is an export of uv.lock (`uv export --format requirements.txt -o requirements.txt`) for tools that need it.
 
 2. Provide configuration via a .env file in the repository root. At minimum set:
 
    DATABASE_URL=postgresql+psycopg://<user>:<password>@<host>:<port>/<db>
-   REDIS_PASSWORD=hello123
+   REDIS_PASSWORD=<your-redis-password>
    REDIS_HOST=redis
    REDIS_PORT=6379
    REDIS_DB=0
@@ -46,9 +50,13 @@ Quickstart (Development)
    API_KEY=<your-api-key>
    WEATHER_API_KEY=<optional-if-you-use-weather-tool>
 
+   Optional: OLLAMA_NUM_CTX (default 4096), EMBEDDING_MODEL (default nomic-embed-text), KNOWLEDGE_BASE_SESSION_ID (default kingslanding_kb), READ_FILE_ALLOWED_DIRS (default ["uploads", "app"]).
+
+   Pull the models first: `ollama pull llama3.2:3b` and `ollama pull nomic-embed-text`. On a machine with a GPU or plenty of free RAM, a stronger tool-calling model such as qwen3:4b picks tools more reliably; on a small CPU-only machine it is several times slower and writes its reasoning into replies.
+
 3. Run locally with Uvicorn (if Redis/Postgres are available):
 
-   uvicorn main:app --reload --host 0.0.0.0 --port 8000
+   uv run uvicorn main:app --reload --host 0.0.0.0 --port 8000
 
 4. Or run with Docker Compose (recommended for consistent runtime):
 
@@ -94,6 +102,28 @@ API Endpoints
   - Max size: 20 MB
   - The file is saved to uploads/, split into chunks, embedded with nomic-embed-text via Ollama embeddings, and stored in Postgres pgvector table document_chunks.
 
+Agent tools
+
+| Tool | general | coding | research |
+|---|---|---|---|
+| search (DuckDuckGo via ddgs) | ✓ | ✓ | ✓ |
+| fetch_url (public pages only; private/local addresses are blocked) | ✓ | ✓ | ✓ |
+| calculator | ✓ | ✓ | ✓ |
+| get_datetime | ✓ | | ✓ |
+| get_weather (needs WEATHER_API_KEY) | ✓ | | |
+| read_file (only inside READ_FILE_ALLOWED_DIRS) | ✓ | ✓ | |
+| search_documents (session uploads + knowledge base) | ✓ | ✓ | ✓ |
+| list_documents | ✓ | ✓ | ✓ |
+| summarize_document | ✓ | ✓ | ✓ |
+
+Knowledge base seeding
+
+Documents uploaded under the session id `kingslanding_kb` are searchable from every session. The seeder downloads openly licensed sources (FastAPI, Python, Django, React, PostgreSQL, Docker, Kubernetes, MDN JavaScript docs, Wikipedia articles, arXiv abstracts), adds a source URL and license header to each file, and uploads them through `POST /files/upload`. It reads API_KEY from your .env and records what it uploaded in data/knowledge_base/, so re-running it only adds new files.
+
+   uv run python scripts/seed_knowledge_base.py --dry-run --limit 100
+   uv run python scripts/seed_knowledge_base.py --limit 100
+   uv run python scripts/seed_knowledge_base.py --limit 200 --sources fastapi,django
+
 Example curl (chat)
 
 curl -X POST "http://localhost:8000/api/agent/chat?session_id=abc123" \
@@ -110,9 +140,9 @@ curl -X POST "http://localhost:8000/files/upload?session_id=abc123" \
 Development notes
 
 - The app uses an application factory (create_app) so it can be created in tests or run with Uvicorn.
-- The lifecycle creates a ThreadPoolExecutor and an OllamaLLM instance stored in app_state for reuse across requests.
-- Vector indexing pipeline uses langchain-community loaders and the OllamaEmbeddings wrapper.
-- Chat memory is stored in Redis and integrated via RedisChatMessageHistory so agent runs persist and replay history per session+mode.
+- The lifecycle creates a ThreadPoolExecutor and a ChatOllama instance stored in app_state for reuse across requests. Blocking work (file writes, PDF loading, embeddings, Redis history) runs on that thread pool so the event loop stays free.
+- Vector indexing pipeline uses langchain-community loaders and langchain-ollama's OllamaEmbeddings.
+- Chat memory is stored in Redis via RedisChatMessageHistory per session+mode; the last 10 messages are sent to the model with each question.
 
 License
 
