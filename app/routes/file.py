@@ -1,9 +1,10 @@
-from fastapi import APIRouter, Depends, Query, UploadFile, File, HTTPException
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException
 from app.db import get_db
 from app.config import settings
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.vector_service import save_uploaded_document, store_document, search_document
 from app.security import verify_api_key
+from app.routes.params import SessionId
 
 files_router = APIRouter( prefix="/files", tags=["files"], dependencies=[Depends(verify_api_key)])
 
@@ -17,7 +18,7 @@ ALLOWED_TYPES = {
 MAX_MB = 20
 
 @files_router.post('/upload')
-async def upload_file( file: UploadFile = File(...), session_id: str = Query(...),db: AsyncSession = Depends(get_db)):
+async def upload_file(session_id: SessionId, file: UploadFile = File(...), db: AsyncSession = Depends(get_db)):
 
     if file.content_type not in ALLOWED_TYPES:
         raise HTTPException(400, f"File type '{file.content_type}' not supported")

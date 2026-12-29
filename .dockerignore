@@ -22,7 +22,8 @@ ENV/
 # environment file
 .env
 .env.*
-!.env.example    # allow example file
+# allow example file
+!.env.example
 
 # git
 .git/
@@ -30,7 +31,7 @@ ENV/
 
 # docker files themselves
 Dockerfile
-docker-compose.yml
+docker-compose.yaml
 .dockerignore
 
 # editor files
@@ -55,3 +56,7 @@ pytest.ini
 # readme and docs
 README.md
 docs/
+
+uploads/
+data/
+sandbox/

@@ -1,3 +1,4 @@
+import secrets
 from .config import settings
 from fastapi import Request, HTTPException, status
 
@@ -14,7 +15,7 @@ async def verify_api_key(request: Request):
     x_api_key = request.headers.get("x-api-key")
 
   
-    if not x_api_key or x_api_key != settings.api_key:
+    if not x_api_key or not secrets.compare_digest(x_api_key.encode(), settings.api_key.encode()):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, 
             detail="Invalid API key"

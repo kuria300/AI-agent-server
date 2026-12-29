@@ -21,9 +21,12 @@ services:
       REDIS_DB: ${REDIS_DB}
       REDIS_TTL: ${REDIS_TTL}
       DATABASE_URL: ${DATABASE_URL}
+      SANDBOX_URL: "http://sandbox:8080"
 
     extra_hosts:
       - "host.docker.internal:host-gateway" # this is needed for linux to access host machine from inside docker container
+    volumes:
+      - uploads_data:/app/uploads
     develop:
       watch:
        - action: sync
@@ -47,7 +50,31 @@ services:
          condition: service_healthy
     networks:
       - kingslanding_network
+      - sandbox_internal
 
+    restart: unless-stopped
+
+  sandbox:
+    build:
+      context: ./sandbox
+    container_name: kingslanding_sandbox
+    environment:
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN:?SANDBOX_TOKEN must be set in .env}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    pids_limit: 64
+    volumes:
+      - sandbox_workspace:/workspace
+    networks:
+      - sandbox_internal
     restart: unless-stopped
 
   redis:
@@ -55,6 +82,8 @@ services:
     container_name: kingslanding_redis
     ports:
       - "6380:6379"
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
     volumes:
       - redis_data:/data
     # writes to disk only so it servives restarts and append every secomd
@@ -62,10 +91,10 @@ services:
       redis-server
       --appendonly yes      
       --appendfsync everysec
-      --requirepass hello123
+      --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
 
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -p 6379 -a hello123 ping || exit 1"]
+      test: ["CMD-SHELL", "redis-cli -p 6379 ping | grep -q PONG || exit 1"]
       interval: 5s
       timeout: 4s
       retries: 5
@@ -106,10 +135,15 @@ services:
 volumes:
   redis_data:
   pgdata:
+  uploads_data:
+  sandbox_workspace:
 
 networks:
   kingslanding_network:
     driver: bridge
+  sandbox_internal:
+    driver: bridge
+    internal: true
 
         
     

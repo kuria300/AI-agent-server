@@ -17,16 +17,22 @@ async def Lifespan(app: FastAPI):
     print(f"starting {settings.app_name}")
     print(f"connecting to llama AI server at {settings.ollama_base_url}")
 
-    from langchain_ollama import OllamaLLM
-    app_state['llm'] = OllamaLLM(
+    from langchain_ollama import ChatOllama
+    app_state['llm'] = ChatOllama(
         model=settings.ollama_model,
         base_url = settings.ollama_base_url,
-        num_ctx=2048, # content window amount of words AI can see at ince rougly 1500 words for my small 8GB ram computer 4096 for more 
+        num_ctx=settings.ollama_num_ctx, # content window amount of words AI can see at ince rougly 1500 words for my small 8GB ram computer 4096 for more 
         temperature=0.1,
         keep_alive="10m",
+        reasoning=False,
     )
 
     app_state['thread_pool'] = ThreadPoolExecutor(max_workers=4)
+
+    from langgraph.checkpoint.memory import InMemorySaver
+    from app.services.agent import PendingApprovalStore
+    app_state['checkpointer'] = InMemorySaver()
+    app_state['pending_approvals'] = PendingApprovalStore()
     # app_state["db"] = connect_to_database()              # connect to DB once
     # initialize a async engine to be used by app 
     engine = get_engine()
@@ -51,7 +57,7 @@ def create_app() -> FastAPI:
     )
 
     origins= [
-        "http://192.168.0.120:3000",
+        "http://192.168.0.156:3000",
         "http://localhost:3000"
     ]
 

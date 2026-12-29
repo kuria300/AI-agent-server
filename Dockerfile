@@ -5,7 +5,7 @@ WORKDIR /app
 
 # install uv from astral(creators of uv) instead of pip which is slow plus its distroless /uv source path and /bin/uv destiation path
 # contains no os shell, python making it small and secure
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.11.18 /uv /bin/uv
 
 # compile evry .py file to pyc(this are only uv installed pacakegs fastapi, cors) bytecode thus in production you dont have to compile again and again when cold starting
 # uv to copy files instead of hard-linking them. When using Docker cache mounts, the cache and the target directory live on separate filesystems, so uv falls back to copying anyway. 
@@ -14,7 +14,6 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
 # UV_NO_CACHE=1
 
 ENV UV_COMPILE_BYTECODE=1 \
-
     UV_LINK_MODE=copy \
     UV_PYTHON_PREFERENCE=only-system
 
